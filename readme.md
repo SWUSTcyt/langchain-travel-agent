@@ -1,5 +1,7 @@
 # 旅游助手 · Travel Agent
 
+**也可以在飞书私聊里改行程。** 例如只把第二天换成室内活动，先看改动，再发 `/full` 对照两天的安排。装好原项目依赖后运行 `python feishu_bot.py` 可以离线体验，示例不需要密钥。[飞书配置和验证范围](docs/飞书私聊接入.md) · [手机回复逻辑](feishu_mobile.py)
+
 一句话出几天行程，地图按天标点连线。基于 LangChain 1.x、通义千问 Qwen 和高德地图 MCP。
 
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
