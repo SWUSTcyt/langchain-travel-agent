@@ -1,0 +1,5 @@
+-r requirements.txt
+python-dotenv>=1.2.1
+lark-channel-sdk==1.4.0
+setuptools<81
+pywin32>=311; sys_platform == "win32"
