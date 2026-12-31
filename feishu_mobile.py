@@ -9,8 +9,16 @@ _DAY = re.compile(rf"第\s*({_NUMBER})\s*[天日]|\bDay\s*({_NUMBER})(?!\d)", re
 _TITLE = re.compile(r"^(?:[【📅🗓️•\s]+|\d+[.、]\s*)?" + "(?:" + _DAY.pattern + ")" +
                     r"(?=\s|[：:（(·｜|，,、—】\-]|$)", re.I)
 MORE = "发送 /full 查看完整行程"
-_CHANGE = re.compile(r"换|改|调整|取消|重新|变成|替换|增加|删|挪|下雨")
+_CHANGE = re.compile(
+    r"换(?!乘|车|线|几次|几趟|多少次)|改|调整|取消|重新|变成|增加|删|挪|重排|延长|缩短|下雨了(?!吗)"
+)
 _KEEP = re.compile(r"不[要用必需]?(?:再)?[改动变换]|保持|照旧|原样|沿用|不做调整|维持")
+_KEEP_OTHERS = re.compile(
+    rf"(?:其他|其它|其余|剩下)的?几?天(?:的?安排)?(?:都|也)?(?:{_KEEP.pattern})"
+)
+_PAST_ACTION = re.compile(
+    r"(?:重新)?(?:规划|安排|修改|调整|更换|改去|改成|改|换成|换|重排)(?:过|好|完|后|之前|之后)?的"
+)
 
 
 # 涉及整体重排或增减天数时，不能擅自锁定其余日期。
@@ -19,6 +27,20 @@ _WHOLE_TRIP = re.compile(
     r"(?:其他|其它|剩下|其余|所有|每)(?:的)?(?:几|[一二两三四五六七八九十\d]+)?天(?:也|都|全部|一起)|"
     r"延长|缩短|重排|全部重|(?:增[加添]?|加|多|减少?|少|删[除去]?|改为|改成|变为|变成)\s*[一二两三四五六七八九十\d]+天"
 )
+
+_NEW_PLAN = re.compile(
+    r"规划|帮我安排|另[一外]个?行程|从头来|"
+    r"(?<![第\d一二两三四五六七八九十])[一二两三四五六七八九十\d]+"
+    r"(?:日游(?!的)|天(?:[一二两三四五六七八九十\d]+晚)?(?=$|[，,。]))"
+)
+
+
+def _change_requested(question, *, include_new=False):
+    # “不要重新推荐”和“第一天会下雨吗”都只是问原安排，不应触发合并。
+    request = re.sub(r"(?:不[要用必需]?|别)(?:再)?(?:重新)?(?:推荐|规划|安排|调整|更换)", "", question)
+    # 指向已有安排的修饰语只描述历史，不应把查店名变成改行程。
+    request = _KEEP.sub("", _PAST_ACTION.sub("", request))
+    return bool(_CHANGE.search(request) or (include_new and _NEW_PLAN.search(request)))
 
 
 def plain_text(raw: str) -> str:
@@ -50,11 +72,12 @@ def _number(match):
 
 def _target(question):
     # 分清「第二天改室内，第一天不动」中的目标日和保留日。
+    question = re.sub(rf"第\s*({_NUMBER})\s*晚", r"第\1天晚上", question)
     refs = list(_DAY.finditer(question))
-    if not refs or not _CHANGE.search(question) or _WHOLE_TRIP.search(question):
+    if not refs or not _change_requested(question) or _WHOLE_TRIP.search(question):
         return None
     if len(refs) == 1:
-        return None if _KEEP.search(question) else _number(refs[0])
+        return None if _KEEP.search(_KEEP_OTHERS.sub("", question)) else _number(refs[0])
     days = set()
     for i, ref in enumerate(refs):
         end = refs[i+1].start() if i+1 < len(refs) else len(question)
@@ -77,6 +100,17 @@ def _sections(text):
         if current is not None:
             days[current].append(line)
     return {day: "\n".join(lines).strip() for day, lines in days.items()}
+
+
+def next_itinerary(question: str, previous: str, answer: str, detail: str) -> str:
+    """选出本轮送达后生效的行程。单纯问时间、店名等不应覆盖分日安排。"""
+    if detail != answer:
+        return detail  # mobile_reply 已核对日期并合并
+    # 分日天气等答复也可能有多天标题，不能仅凭回答格式决定覆盖。
+    if _sections(previous) and not _change_requested(question, include_new=True):
+        return previous
+    # 明确变更却无法拼接时，不把旧行程当作新结果。
+    return answer if _sections(answer) else ""
 
 
 def _short_day(section):
