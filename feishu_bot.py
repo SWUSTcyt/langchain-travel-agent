@@ -12,11 +12,12 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from weakref import WeakValueDictionary
 
 from feishu_dpapi import ProtectionError
-from feishu_mobile import MORE, mobile_reply, plain_text
+from feishu_mobile import MORE, mobile_reply, next_itinerary, plain_text
 from feishu_store import HISTORY, LIMIT, TTL, VERSION, SessionStore, StorageError, private_path
 
 log = logging.getLogger(__name__)
@@ -238,6 +239,26 @@ class ProcessPlanner:
             self._busy = False
 
 
+@dataclass(frozen=True)
+class ActiveTrip:
+    """同一会话只保留一份已送达的当前行程，最近的回信用来核对历史。"""
+    confirmed_at: float
+    last_reply: str
+    itinerary: str
+
+
+def planning_history(history, itinerary):
+    """仅替换本轮规划所用的副本，保持入库和手机实际收到的回答一致。"""
+    if not history or not itinerary or history[-1]["content"] == itinerary:
+        return history
+    last = history[-1]
+    context = "【当前行程】\n" + itinerary
+    if not last["content"].endswith(MORE):
+        # 追问店名后可能还会问「离它多远」，普通回答仍需保留。
+        context = last["content"] + "\n\n" + context
+    return [*history[:-1], {**last, "content": context}]
+
+
 class TravelBot:
     """仅保存最近六轮，历史从成功送达后才生效。SDK 按会话串行投递。"""
 
@@ -251,8 +272,8 @@ class TravelBot:
         self.store = store
         self._sensitive = tuple(value for value in sensitive if value)
         self.seen = OrderedDict()
-        # 仅为 /full 暂存当前已确认版本的详情，不落盘，不将未展示的细节塞入对话历史。
-        self.details = {}
+        # /full 和下一轮规划读同一版行程。手机聊天记录仍只保存实际发出的文字。
+        self.active_trips: dict[tuple[str, str], ActiveTrip] = {}
         self.sessions = {}
         self._locks = WeakValueDictionary()
         self._cancelled = set()
@@ -323,15 +344,15 @@ class TravelBot:
         else:
             self.sessions = {k: v for k, v in self.sessions.items() if now - v[0] < TTL}
             history = self.sessions.get(key, (0, []))[1]
-        self.details = {k: v for k, v in self.details.items() if now - v[0] < TTL}
-        if reset or not history:
-            self.details.pop(key, None)
-        previous = history[-1]["content"] if history else ""
-        cached = self.details.get(key)
-        if cached and cached[1] == previous:
-            previous = cached[2]
-        elif previous.endswith(MORE):
-            previous = ""
+        self.active_trips = {k: v for k, v in self.active_trips.items()
+                             if now - v.confirmed_at < TTL}
+        last = history[-1]["content"] if history else ""
+        active = self.active_trips.get(key)
+        if reset or not history or (active and active.last_reply != last):
+            self.active_trips.pop(key, None)
+            active = None
+        # 重启后若只恢复了短答，不能据此还原隐藏的详情。
+        previous = active.itinerary if active else ("" if last.endswith(MORE) else last)
         save = False
         state = "confirmed"
         if reset:
@@ -350,11 +371,12 @@ class TravelBot:
         else:
             state = "failed"
             try:
+                inputs = planning_history(history, previous)
                 if isinstance(self.planner, ProcessPlanner):
                     # 进程规划器要等到子进程回收后才能回复超时。
-                    answer = await self.planner.run(history, text, self.timeout)
+                    answer = await self.planner.run(inputs, text, self.timeout)
                 else:
-                    answer = await self._bounded(self.planner(history, text), self.timeout)
+                    answer = await self._bounded(self.planner(inputs, text), self.timeout)
                 if not isinstance(answer, str) or not answer.strip():
                     raise ValueError("空结果")
                 if self._private(answer):
@@ -405,10 +427,11 @@ class TravelBot:
         elif turns and success:
             self.sessions[key] = (self.clock(), turns)
         if turns and success:
-            if detail != answer:
-                self.details[key] = (self.clock(), answer, detail)
+            itinerary = next_itinerary(text, previous, answer, detail)
+            if itinerary:
+                self.active_trips[key] = ActiveTrip(self.clock(), answer, itinerary)
             else:
-                self.details.pop(key, None)
+                self.active_trips.pop(key, None)
         return state
 
 
